@@ -445,7 +445,9 @@ SCENES = {
 }
 
 SCENE_PRESET = {
-    "parliament": "chamber", "courthouse": "chamber", "gavel": "night",
+    # stage-2: parliament and gavel brightened one step each (the
+    # Berlin and Kuala Lumpur cards sat too dark on the stage-1 page)
+    "parliament": "dusk", "courthouse": "chamber", "gavel": "chamber",
     "ship": "sea", "patrol": "dusk", "pumpjack": "desert",
     "flags": "chamber", "table": "night",
 }
@@ -725,12 +727,20 @@ def card_frame(d, x, y, w, h):
     d.rectangle([x, y, x + w, y + h], fill=CARD_BG, outline=FAINT)
 
 
-def art_zone(d, x, y, w, pic_h, feat, banner_text, label):
+def art_zone(img, d, x, y, w, pic_h, feat, banner_text, label):
     """Picture zone with safe band, art, banner, badge and pill."""
     kind, spec = feat["art"]
     if kind == "scene":
         gradient(d, (x, y, x + w, y + pic_h), SCENE_PRESET[spec])
-        SCENES[spec](d, (x + 3, y + SAFE_BAND, x + w - 3, y + pic_h - 15))
+        # the scene is painted on its own layer and pasted back only
+        # inside the picture box: the clip is enforced by the
+        # renderer, not by each scene's good behaviour
+        box = (x + 3, y + SAFE_BAND, x + w - 3, y + pic_h - 15)
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        SCENES[spec](ImageDraw.Draw(layer), box)
+        ibox = tuple(int(v) for v in box)
+        region = layer.crop(ibox)
+        img.paste(region, (ibox[0], ibox[1]), region)
     elif kind == "kpi":
         dia_kpi(d, (x + 3, y + SAFE_BAND, x + w - 3,
                     y + pic_h - 15 - DIA_BOTTOM_PAD),
@@ -743,11 +753,11 @@ def art_zone(d, x, y, w, pic_h, feat, banner_text, label):
     badge_pill(d, x + 4, y + 2, feat["n"], feat["cert"], label)
 
 
-def mid_card(d, x, y, w, h, feat):
+def mid_card(img, d, x, y, w, h, feat):
     label = "card %d" % feat["n"]
     card_frame(d, x, y, w, h)
     pic_h = 66
-    art_zone(d, x, y, w, pic_h, feat, feat["banner"], label)
+    art_zone(img, d, x, y, w, pic_h, feat, feat["banner"], label)
     ty = y + pic_h + 4
     ty = lay_text(d, x + 5, ty, feat["headline"], F(SERIF_B, 12), w - 10,
                   2, 14.5, INK, label + " headline")
@@ -770,8 +780,7 @@ def lead_card(d, x, y, w, h, lead):
     elif lead["kind"] == "hemicycle":
         lead_hemicycle(d, (x, y + SAFE_BAND, x + w, y + pic_h), lead,
                        banner_top)
-        banner(d, (x, y, x + w, y + pic_h),
-               "DELIMITATION PACKAGE \u2014 RAJYA SABHA", label)
+        banner(d, (x, y, x + w, y + pic_h), lead["banner"], label)
     else:
         lead_scene_stat(d, (x, y, x + w, y + pic_h), lead, banner_top)
         banner(d, (x, y, x + w, y + pic_h), lead["banner"], label)
@@ -878,6 +887,17 @@ def date_check(d, y0, y1):
              10, INK, "date check body")
 
 
+def _strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _strings(v)
+
+
 def consistency_qa():
     page_text = []
     for lead in C.LEADS:
@@ -891,10 +911,56 @@ def consistency_qa():
            "consistency: %r from DATE CHECK appears as content" % banned)
     qa(C.LEADS[1]["big"] == C.NUMBERS[1][0],
        "consistency: vote figure differs between lead and numbers")
-    qa(len(C.LEADS) + len(C.FEATURED) + len(C.BRIEFS) == 40,
-       "consistency: story count is not 40")
-    for n in C.PINS:
-        qa(1 <= n <= 40, "consistency: pin for unknown story %d" % n)
+    # story numbering is a clean 1..N across the three tiers
+    nums = ([s["n"] for s in C.LEADS] + [s["n"] for s in C.FEATURED]
+            + [b[0] for b in C.BRIEFS])
+    qa(nums == list(range(1, len(nums) + 1)),
+       "consistency: story numbering is not a clean 1..N")
+    # the map pin set is exactly the featured thirteen (fix 2: the
+    # stage-1 page pinned briefs as well as featured stories)
+    qa(set(C.PINS) == set(nums[:len(C.LEADS) + len(C.FEATURED)]),
+       "consistency: map pins are not exactly the featured stories")
+    # no blank sources anywhere, and no aggregator is ever named as
+    # a source (CM10 trace-back: WireMinute / N Globe are banned)
+    srcs = ([s["source"] for s in C.LEADS]
+            + [s["source"] for s in C.FEATURED]
+            + [b[2] for b in C.BRIEFS])
+    for s in srcs:
+        qa(bool(s and s.strip()), "consistency: a blank source")
+        qa("WireMinute" not in s and "N Globe" not in s,
+           "consistency: aggregator named as source: " + s)
+    # diagram discipline (2026-12-04 safety fixes): at most two bars
+    # on a kpi card, at most five white-ground diagrams in the middle
+    # tier, and a hemicycle only for a vote of 50+ seats
+    white = 0
+    for feat in C.FEATURED:
+        kind, spec = feat["art"]
+        if kind in ("kpi", "chart"):
+            white += 1
+        if kind == "kpi":
+            qa(len(spec["rows"]) <= 2,
+               "consistency: kpi card %d has over 2 bars" % feat["n"])
+    qa(white <= 5,
+       "consistency: over 5 white diagrams in the middle tier")
+    for lead in C.LEADS:
+        if lead["kind"] == "hemicycle":
+            qa(sum(v for _, v in lead["seats"]) >= 50,
+               "consistency: hemicycle under 50 seats")
+    # tofu guard (fix 1): every glyph on the page must be covered by
+    # the page fonts.  U+2212, U+2248 and U+25BC are absent from all
+    # seven of them (that was the stage-1 card-7 box); the non-ASCII
+    # set below is the verified-covered one, so anything else fails.
+    covered = set("\u00b7\u2014\u2013\u00a5\u00b0\u201c\u201d"
+                  "\u2018\u2019\u00e9\u00ed\u00e1\u00f1\u00fa"
+                  "\u00fc")
+    for text in _strings([C.MASTHEAD, C.DAY_LINE, C.SUBHEAD,
+                          C.REGION_LINE, C.NUMBERS, C.TIMELINE,
+                          C.LEADS, C.FEATURED, C.BRIEFS, C.DATE_CHECK,
+                          C.LEGEND, C.MAP_TITLE]):
+        for ch in text:
+            qa(ord(ch) < 128 or ch in covered,
+               "consistency: glyph U+%04X is not covered by the "
+               "page fonts" % ord(ch))
 
 
 # -------------------------------------------------------------- build
@@ -948,8 +1014,8 @@ def build():
     mw = (W - 2 * MARGIN - 32) / 5
     for r in range(2):
         for cix in range(5):
-            mid_card(d, MARGIN + cix * (mw + 8), my + r * 146, mw, 138,
-                     C.FEATURED[r * 5 + cix])
+            mid_card(img, d, MARGIN + cix * (mw + 8), my + r * 146,
+                     mw, 138, C.FEATURED[r * 5 + cix])
     # bottom zone, date check, legend
     bottom_zone(d, 744, 966)
     date_check(d, 968, 1002)
